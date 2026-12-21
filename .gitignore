@@ -1,0 +1,13 @@
+*.pdf
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+tmp/
+.venv/
+__pycache__/
+node_modules/
+dist/
+target/
