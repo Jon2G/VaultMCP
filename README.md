@@ -22,6 +22,7 @@ per-use approval and audit first-class.
 
 Design phase. Scope and technology agreed; implementation has not
 started. See the issue tracker for the plan.
+See [docs/security/threat-model.md](docs/security/threat-model.md) for the threat model, trust boundaries, and no-recovery policy.
 
 ## Design principles
 
