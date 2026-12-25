@@ -51,6 +51,16 @@ All MCP tool inputs and outputs are JSON objects conforming to JSON Schema Draft
 
 The MCP layer **MUST** pass an authenticated caller identity (`agent_id` and agent display name, bound to the registered MCP session) out of band to the broker. The agent **MUST NOT** self-assert `agent_id` in tool arguments.
 
+**Agent authentication, token storage, and revocation precedence:**
+
+- **Bearer-token enrollment:** Each enrolled agent receives a unique 256-bit token generated from an OS CSPRNG. The plaintext token **MUST** be displayed to the user exactly once at enrollment and **MUST NOT** be stored, logged, or re-retrieved by the broker thereafter.
+- **Hashed verifier storage:** The local broker credential store **MUST** persist only `(agent_id, salt, SHA-256(salt || token), status_cache)` — using a unique 16-byte per-agent CSPRNG `salt` and the raw 32-byte `token` — and **MUST NEVER** store plaintext bearer tokens. Token verification **MUST** compare digests in constant time.
+- **Terminal revocation:** Consistent with `docs/specs/vault-format-v1.md`, `"revoked"` is permanently terminal for a given `agent_id` in v1; re-enrollment after revocation **MUST** generate a fresh UUIDv4 `agent_id` and a new 256-bit bearer token.
+- **Fail-closed evaluation precedence (before `vault_locked`):** On every MCP call (`list_logins` and `request_fill`), the broker **MUST** authenticate the bearer token and check the local revocation cache (`status_cache`) **before** checking `vault_locked` or revealing any vault state:
+  1. Unknown `agent_id` or failed bearer-token verification **MUST** return `agent_not_registered` (even when the vault is locked).
+  2. Locally revoked `agent_id` (`status_cache == "revoked"`) **MUST** return `agent_revoked` (even when the vault is locked, without waiting for unlock or sync).
+  3. Only after authentication and local revocation succeed **MAY** the broker inspect vault lock state (`vault_locked`) and, when unlocked, cross-check the authoritative `agents[]` list (cancelling any in-flight approvals or flows immediately if revoked).
+
 ### 3.1 `list_logins` Request Schema
 
 Returns non-secret metadata for eligible web logins the calling agent is permitted to see, optionally filtered by `origin`, `query`, or `tag`. Items are excluded when `deleted == true`, `agent_access.enabled == false`, the calling `agent_id` is in `deny_agents`, `allow_agents` is non-empty and the calling `agent_id` is not in it, or `origins` is empty (non-web entries cannot be filled over HTTPS).
@@ -167,7 +177,7 @@ The metadata allowlist per login item is **exactly** `(id, label, origins, accou
 }
 ```
 
-On failure (for example `vault_locked`, `agent_revoked`, `agent_not_registered`, `rate_limited`, `invalid_request`, `internal_error`), `list_logins` returns the shared error object defined in Section 3.5.
+On failure (for example `agent_not_registered`, `agent_revoked`, `vault_locked`, `rate_limited`, `invalid_request`, `internal_error`), `list_logins` returns the shared error object defined in Section 3.5.
 
 ### 3.3 `request_fill` Request Schema
 
@@ -302,13 +312,35 @@ Result-only response. `filled_origin` contains strictly `scheme://host[:port]` (
         "error": {
           "$ref": "urn:vaultmcp:schema:v1:error"
         }
+      },
+      "if": {
+        "properties": {
+          "status": { "const": "denied" }
+        },
+        "required": ["status"]
+      },
+      "then": {
+        "properties": {
+          "error_code": {
+            "enum": ["approval_denied", "approval_timeout"]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "error_code": {
+            "not": {
+              "enum": ["approval_denied", "approval_timeout"]
+            }
+          }
+        }
       }
     }
   ]
 }
 ```
 
-When `status` is `"denied"` or `"failed"`, `error_code` **MUST** equal `error.code`. `approval_denied` and `approval_timeout` use `status: "denied"`; all other terminal errors use `status: "failed"`.
+When `status` is `"denied"` or `"failed"`, runtime validators **MUST** enforce `error_code === error.code` (JSON Schema Draft 2020-12 cannot express cross-field equality). `approval_denied` and `approval_timeout` **MUST** pair exclusively with `status: "denied"`; all other terminal errors **MUST** pair exclusively with `status: "failed"`.
 
 ### 3.5 Shared Error Object Schema
 
@@ -382,9 +414,9 @@ When `status` is `"denied"` or `"failed"`, `error_code` **MUST** equal `error.co
 
 | Code | Fixed `message` Template | When It Occurs | What the Agent Learns | Retry? |
 | --- | --- | --- | --- | --- |
-| `vault_locked` | `"Vault is locked; user unlock is required."` | No active unlocked session key in broker memory. | Vault is unavailable until the user unlocks it. | Yes, after user unlocks. |
-| `agent_revoked` | `"Calling agent has been revoked."` | Registered `agent_id` is marked revoked. | This agent cannot access VaultMCP. | No. |
-| `agent_not_registered` | `"Calling agent is not registered."` | MCP session identity is unknown to broker. | Agent lacks enrollment. | No. |
+| `vault_locked` | `"Vault is locked; user unlock is required."` | No active unlocked session key in broker memory (checked only after agent authentication and local revocation pass). | Vault is unavailable until the user unlocks it. | Yes, after user unlocks. |
+| `agent_revoked` | `"Calling agent has been revoked."` | Registered `agent_id` is marked revoked (checked locally before `vault_locked`; permanently terminal per `agent_id` in v1 — re-enrollment requires a fresh UUIDv4 `agent_id`). | This agent cannot access VaultMCP. | No. |
+| `agent_not_registered` | `"Calling agent is not registered."` | MCP session identity is unknown to broker or bearer token failed constant-time verification (checked before `vault_locked`). | Agent lacks enrollment. | No. |
 | `login_not_found` | `"Requested login was not found."` | `login_id` does not exist, is tombstoned, has `agent_access.enabled == false`, is denied to this agent (`deny_agents` or excluded by non-empty `allow_agents`), or is non-web (`origins` empty). | No usable login matches `login_id`. | No (call `list_logins`). |
 | `origin_not_allowed` | `"Target URL origin is not allowed for this login."` | Pre-approval check (or live re-check at approval completion / `PASSWORD_STEP`): normalized origin of `target_url` (or bound `exact_origin`) is not in login's exact `origins` allowlist, or scheme is not `https`. | Target URL is rejected; no approval prompt shown or pending approval aborted. | Only with an allowed login/origin. |
 | `origin_mismatch` | `"Browser origin did not match the approved origin."` | Injection-time check: browser top-level origin, frame ancestor origin, `document.baseURI` origin, or resolved form owner `action` / associated submit control `formaction` origin (including detached `form="<id>"` controls, or nonexistent/ambiguous `form` ID) differs from the approved `exact_origin`. | Navigation, redirect, or cross-origin form blocked the fill. | Only after user is on the legitimate page. |
@@ -405,16 +437,16 @@ When `status` is `"denied"` or `"failed"`, `error_code` **MUST** equal `error.co
 
 ## 4. Origin Validation and URL Normalization Rules
 
-Before displaying an approval prompt and again before injecting credentials, the broker **MUST** canonicalize URLs strictly using WHATWG URL parsing rules:
+Before displaying an approval prompt and again before injecting credentials, the broker **MUST** canonicalize URLs strictly using WHATWG URL parsing rules (after rejecting raw backslashes `\` prior to parsing so normalization cannot mask authority confusion):
 
-1. **HTTPS only:** Scheme **MUST** be `https`. Reject `http:`, `javascript:`, `data:`, `blob:`, `file:`, `about:`, `chrome:`, and custom schemes unconditionally in v1. HTTP downgrade is never permitted.
-2. **No userinfo:** Reject any URL containing `username` or `password` components (`https://portal.example.com@attacker.example/`).
-3. **Host canonicalization:** Lowercase ASCII host, convert internationalized domain names to Punycode (IDNA2008 / UTS #46 non-transitional), and reject trailing-dot host variants if they do not match the canonical allowlist entry verbatim.
+1. **HTTPS only:** Scheme **MUST** be `https`. Reject `http:`, `javascript:`, `data:`, `blob:`, `file:`, `about:`, `chrome:`, and custom schemes unconditionally in v1 — including loopback hosts (`http://localhost`, `http://127.0.0.1`, `http://[::1]`). There is no `http://` development exception for credential origins in v1 (distinct from the loopback broker-to-browser control transport in Section 7.1). HTTP downgrade is never permitted.
+2. **No userinfo or backslashes:** Reject any URL containing `username` or `password` components (`https://portal.example.com@attacker.example/`) and reject any URL containing a raw backslash (`\`) in the scheme/authority (before the path, query, or fragment delimiter).
+3. **Host canonicalization:** Lowercase ASCII host, reject empty hosts, convert internationalized domain names to Punycode using **non-transitional** UTS #46 / IDNA2008 processing, and reject trailing-dot FQDNs (e.g., `https://example.com.`) unconditionally.
 4. **Port canonicalization:** Strip default port `:443`. Non-default ports (e.g. `:8443`) are part of the origin and must match verbatim.
 5. **Exact origin comparison:** Compare the tuple `(scheme, normalized_host, effective_port)` for byte-for-byte equality against each entry in the login's `origins` allowlist.
    - **No** wildcard matching (`*.example.com`).
    - **No** suffix or eTLD+1 matching (`https://portal-billing.example`, `https://evil.portal.example.com`, and `https://sub.portal.example.com` all fail to match `https://portal.example.com`).
-6. **Display vs. storage:** Query strings and fragments are discarded before approval display and audit logging. Only the origin (`scheme://host[:port]`) is bound by approval and returned in `filled_origin`.
+6. **Origin-only fields vs. `target_url`:** Origin fields (`list_logins.request.origin`, `origins[]`, and `filled_origin`) **MUST** reject paths, query strings, and fragments in addition to userinfo and backslashes. For `request_fill.request.target_url`, query strings and fragments are discarded before approval display and audit logging; only the canonical origin (`scheme://host[:port]`) is bound by approval and returned in `filled_origin`.
 
 ## 5. Per-Use Approval Protocol and Cryptographic Binding
 
@@ -470,7 +502,7 @@ The broker binds each approval decision to the exact execution context so neithe
    ```
    Computing `approval_mac` over the immutable displayed snapshot ensures async mutation of the pending record cannot be signed silently when the user clicks **Approve**. (Length-prefixed or RFC 8785 JCS canonicalization **MUST** be used to prevent field-boundary ambiguity.)
 4. Upon user **Approve**, immediately before decryption, and again immediately before DOM injection, the broker:
-   - Re-verifies live authorization state: (a) the vault is still unlocked (`vault_locked` otherwise); (b) `agent_id` is not revoked in the local kill-switch store or `agents[]` (`agent_revoked` otherwise); (c) `login_id` still exists and is not tombstoned (`login_not_found` otherwise); (d) `item.agent_access` still evaluates to `ELIGIBLE` for `agent_id` per `docs/specs/vault-format-v1.md` §5.4 (`login_not_found` otherwise, matching the collapsed error contract in Section 3.6); and (e) `exact_origin` is still present in `item.origins` (`origin_not_allowed` otherwise).
+   - Re-verifies live authorization state: (a) `agent_id` is authenticated and not revoked in the local kill-switch store (`agent_not_registered` / `agent_revoked` otherwise, checked before `vault_locked`); (b) the vault is still unlocked (`vault_locked` otherwise); (c) `agent_id` is not revoked in `agents[]` (`agent_revoked` otherwise); (d) `login_id` still exists and is not tombstoned (`login_not_found` otherwise); (e) `item.agent_access` still evaluates to `ELIGIBLE` for `agent_id` per `docs/specs/vault-format-v1.md` §5.4 (`login_not_found` otherwise, matching the collapsed error contract in Section 3.6); and (f) `exact_origin` is still present in `item.origins` (`origin_not_allowed` otherwise).
    - Re-reads `exact_origin`, `browser_session_id`, and `isolation_mode` directly from the browser control channel (and for `cloud_browser`, re-verifies `capability_descriptor_sha256`, `lock_token_sha256`, and live exclusive-lock liveness/unexpired lease per Section 7.2).
    - Recomputes `expected_mac` using the live values and compares with `approval_mac` in constant time.
    - Checks `now <= expires_at` using a monotonic clock.
@@ -530,7 +562,7 @@ sequenceDiagram
 
     Agent->>MCP: request_fill(login_id, target_url, "local_browser", intent_summary)
     MCP->>Broker: Forward request + authenticated agent_id
-    Broker->>Broker: Check vault unlocked, agent active, login eligible, rate limits
+    Broker->>Broker: Verify bearer token & local revocation (before vault_locked), then vault unlocked, login eligible, rate limits
     Broker->>Broker: Normalize target_url & exact-match login origins
     alt Origin invalid or HTTP
         Broker-->>MCP: error(origin_not_allowed)
@@ -613,7 +645,7 @@ sequenceDiagram
 
     Agent->>MCP: request_fill(login_id, target_url, "cloud_browser", intent_summary)
     MCP->>Broker: Forward request + authenticated agent_id
-    Broker->>Broker: Validate vault, agent, login eligible, rate limits, exact origin
+    Broker->>Broker: Verify bearer token & local revocation (before vault_locked), then vault unlocked, login eligible, rate limits, exact origin
     Broker->>Cloud: mTLS capability handshake (challenge_nonce, session_id)
     Cloud-->>Broker: Ed25519-signed capability descriptor (key_id, isolation_mode, expires_at)
     alt Signature unpinned/invalid, handshake fails, or required isolation missing
