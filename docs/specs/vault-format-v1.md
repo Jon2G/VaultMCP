@@ -108,7 +108,7 @@ Before invoking Argon2id, readers MUST enforce all checks below and fail closed 
 2. **Magic**: `envelope[0..8]` MUST equal `56 4D 43 50 56 4C 54 00`.
 3. **Version and flags**: `format_version` MUST equal `1`; `flags` MUST equal `0x0000`.
 4. **Algorithm identifiers and reserved bytes**: `kdf_alg_id == 0x01`, `kdf_version == 0x13`, `kdf_reserved == 0x0000`, `aead_alg_id == 0x01`, `aead_reserved == 00 00 00`.
-5. **KDF parameter bounds**: `kdf_m_cost`, `kdf_t_cost`, and `kdf_p_cost` MUST lie within the enforced floor and ceiling in Section 3.1, and MUST satisfy RFC 9106 structural validity (`kdf_m_cost >= 8 * kdf_p_cost`).
+5. **KDF parameter bounds**: `kdf_m_cost`, `kdf_t_cost`, and `kdf_p_cost` MUST lie within the enforced floor and ceiling in Section 3.1, MUST satisfy RFC 9106 structural validity (`kdf_m_cost >= 8 * kdf_p_cost`), and MUST satisfy the combined DoS work-factor cap `kdf_m_cost * kdf_t_cost <= 1_048_576` (KiB-passes, computed with overflow-safe `u64` arithmetic before invoking Argon2id).
 6. **Exact file length**: `file_length` MUST equal `136 + ciphertext_len + 16`. Both truncated files and files with trailing garbage bytes MUST be rejected. (Check `ciphertext_len` overflow safely using checked arithmetic before adding.)
 7. **Revision and `parent_hash` consistency**:
    - `revision` MUST be in `[1, 2^53 - 1]` (ensures exact integer representation in JSON / IEEE-754 runtimes).
@@ -138,7 +138,12 @@ Parameter defaults below are **proposed defaults pending Phase 2 cross-browser a
 Additional parameter rules:
 
 - RFC 9106 requires `kdf_m_cost >= 8 * kdf_p_cost`. Readers MUST reject headers violating this condition.
-- **No silent downgrade**: Clients MUST reject any vault whose header parameters fall below the minimum floor or above the sanity ceiling (DoS guard). Clients MUST NOT silently clamp, reduce, or substitute weaker parameters, and MUST NOT fall back to legacy KDFs (e.g., PBKDF2 or scrypt).
+- **Combined DoS work-factor ceiling**: In addition to the independent per-parameter ceilings above, readers MUST enforce `kdf_m_cost * kdf_t_cost <= 1_048_576` (KiB-passes, computed with overflow-safe `u64` arithmetic) at parse time **before** invoking Argon2id (pending Phase 2 benchmark confirmation):
+  - Proposed default `65536 * 3 = 196_608` -> accepted.
+  - `262144 * 4 = 1_048_576` (256 MiB × 4 passes) -> accepted (at ceiling).
+  - `65536 * 16 = 1_048_576` (64 MiB × 16 passes) -> accepted (at ceiling).
+  - `262144 * 16 = 4_194_304` (256 MiB × 16 passes) -> **rejected** (exceeds ceiling; blocks ~21× default work before AEAD verification).
+- **No silent downgrade**: Clients MUST reject any vault whose header parameters fall below the minimum floor, exceed any per-parameter ceiling, or exceed the combined work-factor ceiling (DoS guard). Clients MUST NOT silently clamp, reduce, or substitute weaker parameters, and MUST NOT fall back to legacy KDFs (e.g., PBKDF2 or scrypt).
 - A client encountering parameters above the sanity ceiling SHOULD present an explicit error indicating that the file exceeds supported resource limits and MAY be corrupted or maliciously crafted.
 
 ### 3.2 Rationale Against WASM 32-Bit and Mobile Browser Constraints
@@ -146,14 +151,14 @@ Additional parameter rules:
 - **WASM 32-bit memory ceiling**: WebAssembly `memory32` has a theoretical 4 GiB address space, but mobile browser tabs (especially iOS Safari and memory-constrained Android WebViews) frequently terminate renderer processes when sustained heap + WASM linear memory allocations spike into the 256–512 MiB range alongside JS runtime overhead.
 - **Why 64 MiB proposed default**: `m_cost = 65536` KiB (64 MiB) with `t_cost = 3`, `p_cost = 1` sits comfortably above the OWASP minimum baseline (`19 MiB, t=2, p=1`) while staying well below mobile OOM danger zones. It leaves headroom to raise `t_cost` or `m_cost` in a future parameter upgrade without changing the v1 envelope format.
 - **Why `p_cost = 1` by default**: Multi-threaded Argon2id in browsers requires `SharedArrayBuffer` and strict COOP/COEP HTTP headers, which complicate embedded/PWA/MCP deployment and increase peak memory churn across workers. Single-lane `p_cost = 1` yields deterministic single-threaded execution everywhere.
-- **Why a 256 MiB ceiling**: Without an upper bound, an attacker who swaps `vault.vmcp` with a malicious header advertising `m_cost = 4000000` (4 GiB) or `t_cost = 10000` could crash or freeze the client during unlock (denial-of-service).
+- **Why a 256 MiB ceiling and combined cap**: Without upper bounds, an attacker who swaps `vault.vmcp` with a malicious header advertising `m_cost = 4000000` (4 GiB) or `t_cost = 10000` could crash or freeze the client during unlock (denial-of-service). Even within independent ceilings, `m_cost = 262144, t_cost = 16` would force ~21× the proposed default work before AEAD verification, so the joint `kdf_m_cost * kdf_t_cost <= 1_048_576` cap bounds combined CPU-memory cost.
 - **Target unlock latency (qualitative)**: Phase 2 benchmarks should tune defaults so unlock stays responsive on mid-range mobile devices while remaining meaningfully expensive for offline GPU/ASIC brute-force attacks (qualitative target: roughly 0.25–1.5 s on desktop/mobile; exact figures to be measured in Phase 2).
 
 ### 3.3 Exact Key Derivation Procedure
 
 1. **Master password normalization**: Encode the master password string using Unicode Normalization Form C (NFC) before UTF-8 encoding (`password_bytes = UTF8(NFC(password))`). Do NOT trim leading or trailing whitespace.
    - *Note*: NFC ensures identical byte sequences across platforms (e.g., macOS NFD vs. Linux/Windows NFC for accented characters).
-2. **Domain-separation input**: Use the fixed 20-byte ASCII string as RFC 9106 `associated_data` (`X`):
+2. **Domain-separation input**: Use the fixed 20-byte ASCII string as RFC 9106 `associated_data` (`X`). This is the **single normative v1 KDF construction** (no alternative wrapper such as HKDF is permitted in v1; switching constructions requires a `format_version` bump). Phase 2 implementation requirement: the selected Rust/WASM Argon2id crate MUST expose RFC 9106 `associated_data` support directly (not a runtime fallback).
    ```text
    kdf_ad = ASCII("vaultmcp.vmcp.v1.kdf")
           = 76 61 75 6C 74 6D 63 70 2E 76 6D 63 70 2E 76 31 2E 6B 64 66   (20 bytes)
@@ -176,7 +181,7 @@ Additional parameter rules:
 
 ### 3.4 Salt Freshness and Memory Zeroization
 
-- **Salt freshness**: `kdf_salt` MUST be generated from a platform CSPRNG (`crypto.getRandomValues` in browsers/WASM hosts, OS CSPRNG in native brokers) when creating a vault and MUST be freshly regenerated on every re-encryption, master-password change, or Argon2id parameter upgrade.
+- **Salt freshness**: `kdf_salt` MUST be generated from a platform CSPRNG (`crypto.getRandomValues` in browsers/WASM hosts, OS CSPRNG in native brokers) when creating a vault and MUST be freshly regenerated on every re-encryption, master-password change, or Argon2id parameter upgrade. Implementations MUST check for CSPRNG errors (failing closed and aborting sealing on error) and MUST assert that a newly generated `kdf_salt` is not all-zero bytes before sealing. This is a generation-time guard against broken or stubbed RNGs and does not reject valid read-time test vectors.
 - **Session saves**: While a vault remains unlocked in memory, routine item saves MAY reuse the session's derived `key` and `kdf_salt` to avoid forcing master-password re-entry on every edit, **provided** every single encryption generates a fresh 24-byte `aead_nonce` (Section 4.2). Implementations MAY optionally re-derive with a fresh salt on every save.
 - **Zeroization expectations**:
   - Implementations MUST explicitly overwrite mutable buffers holding `password_bytes`, `key`, Argon2id working memory, and decrypted plaintext JSON bytes with zeros on vault lock, idle timeout, failed unlock, error exit, and session teardown.
@@ -205,11 +210,12 @@ plaintext_utf8_bytes   = XChaCha20-Poly1305.Open(key, aead_nonce, envelope[136..
 
 ### 4.2 Nonce Uniqueness and Nonce-Reuse Consequences
 
-- Every encryption operation — including routine edits, conflict copies, re-encryptions, and password changes — MUST generate a brand-new 24-byte `aead_nonce` from a CSPRNG.
+- Every encryption operation — including routine edits, conflict copies, re-encryptions, and password changes — MUST generate a brand-new 24-byte `aead_nonce` from a CSPRNG. Implementations MUST check for CSPRNG errors (failing closed and aborting sealing on error) and MUST assert that a newly generated `aead_nonce` is not all-zero bytes before sealing. This is a generation-time guard against broken or stubbed RNGs and does not reject valid read-time test vectors.
 - **Consequences of nonce reuse**: Reusing a `(key, aead_nonce)` pair with two different plaintexts under XChaCha20-Poly1305 is catastrophic:
   1. **Confidentiality loss**: Both messages are XORed with the identical ChaCha20 keystream; `C1 XOR C2 = P1 XOR P2`, enabling plaintext recovery.
   2. **Integrity loss**: Reusing a Poly1305 one-time key `r` allows an attacker to solve for `r` algebraically from two tags and forge arbitrary valid ciphertexts and headers under that key.
 - **Why random 192-bit nonces are acceptable**: Standard 96-bit random nonces (ChaCha20-Poly1305 / AES-GCM) reach a `2^-32` collision probability around `2^32` messages, making stateless multi-device encryption risky. With a 192-bit XChaCha20 nonce, the birthday bound reaches `2^-32` collision probability only at approximately `2^80` encryptions — astronomically beyond the lifetime of any vault even across billions of edits and offline clients. Stateless CSPRNG nonce generation therefore avoids cross-device nonce-counter synchronization hazards.
+- **VM-snapshot caveat**: Random 192-bit nonces preserve uniqueness across offline devices and backup restores only when the host CSPRNG provides fresh entropy. Running a broker from cloned VM snapshots that resume with identical RNG state can cause nonce reuse and is an operational deployment risk outside the cryptographic envelope's control.
 
 ### 4.3 Fail-Closed Decryption
 
@@ -240,7 +246,7 @@ Plaintext is encoded as **compact UTF-8 JSON** (RFC 8259):
 | `created_at` | string | Yes | RFC 3339 UTC timestamp (`Z`, millisecond precision). Immutable after creation. |
 | `updated_at` | string | Yes | RFC 3339 UTC timestamp (`Z`, millisecond precision). MUST satisfy `updated_at >= created_at`. |
 | `last_client_id` | string | Yes | Canonical lowercase UUIDv4 identifying the client instance that produced this revision. |
-| `items` | array | Yes | Array of `LoginItem` objects. Every `id` MUST be unique within `items`. |
+| `items` | array | Yes | Array of `LoginItem` objects. Every `id` MUST be unique within `items`. No hard cap in the vault format; `list_logins` caps its projection at 500 entries with a `truncated` flag per `docs/specs/protected-delivery-protocol.md`. |
 | `agents` | array | Yes | Array of `AgentRecord` objects (Section 7). Every `agent_id` MUST be unique within `agents`. |
 
 **Header-to-plaintext binding invariants**: After AEAD verification and JSON parsing, readers MUST verify:
@@ -257,11 +263,11 @@ The schema uses `account_identifier` as the single canonical key for username, e
 | --- | --- | :---: | --- |
 | `id` | string | Yes | Canonical lowercase UUIDv4. Immutable after creation. |
 | `label` | string | Yes | Non-empty trimmed string, `1..128` Unicode code points. Required disambiguator (e.g., `"Utility Portal - Home"`). |
-| `origins` | string[] | Yes | Array of normalized origin strings (Section 5.6); `0..32` unique entries. Empty array allowed for non-web entries. |
+| `origins` | string[] | Yes | Array of normalized origin strings (Section 5.6); `0..32` unique entries. Empty array allowed for non-web entries (which remain valid vault items but are excluded from `list_logins`; see Section 6.1). |
 | `account_identifier` | string | Yes | `0..256` Unicode code points (username, email, or account number). |
 | `password` | string | Yes | Secret value. `1..1024` Unicode code points when `deleted == false`; MUST be `""` when `deleted == true` (scrubbed). |
 | `notes` | string \| null | Yes | Optional secret note (`0..4096` code points) or `null`. MUST be `null` when `deleted == true` (scrubbed). |
-| `tags` | string[] | Yes | `0..16` unique trimmed lowercase strings, each `1..32` Unicode code points. |
+| `tags` | string[] | Yes | `0..16` unique ASCII strings, each `1..32` chars, matching `^[a-z0-9][a-z0-9._-]*$` (shared with `docs/specs/protected-delivery-protocol.md`). |
 | `agent_access` | object | Yes | Per-item agent access policy (see Section 5.4). |
 | `created_at` | string | Yes | RFC 3339 UTC timestamp (`Z`, ms precision). Immutable after creation. |
 | `updated_at` | string | Yes | RFC 3339 UTC timestamp (`Z`, ms precision). MUST satisfy `updated_at >= created_at`. |
@@ -281,7 +287,7 @@ The schema uses `account_identifier` as the single canonical key for username, e
 | `allow_agents` | string[] | Yes | Array of lowercase UUIDv4 `agent_id` values. Empty array means "all active registered agents allowed unless denied." |
 | `deny_agents` | string[] | Yes | Array of lowercase UUIDv4 `agent_id` values. Takes precedence over `allow_agents`. |
 
-**Deterministic access evaluation order** (evaluated before prompting the user for per-use fill approval):
+**Deterministic access evaluation order** (evaluated for `list_logins` visibility per Section 6.1 — together with excluding empty `origins` — and before prompting the user for per-use fill approval):
 1. If `item.deleted == true` -> **DENY**.
 2. If `item.agent_access.enabled == false` -> **DENY**.
 3. If the requesting `agent_id` is absent from `agents[]` or has `status == "revoked"` -> **DENY**.
@@ -301,13 +307,12 @@ Fill authorization is strictly origin-scoped. Every URL or origin added to `orig
 
 1. **Extract origin triple `(scheme, host, port)` only**: Path, query string, and fragment are stripped/ignored for matching and authorization. A credential authorized for `https://portal.example.com` matches `https://portal.example.com/login` and `https://portal.example.com/billing`, never a different origin.
 2. **Reject userinfo and wildcards**: Any input containing userinfo (`user:pass@host`) or wildcard characters (`*`) MUST be rejected.
-3. **Scheme**: Lowercase ASCII. MUST be `https`. All other schemes (`http`, `file`, `ftp`, `javascript`, `data`, `chrome-extension`, etc.) MUST be rejected by default.
-   - *Optional dev-only exception*: `http://localhost`, `http://127.0.0.1`, and `http://[::1]` (with optional port) MAY be permitted **only** when the user explicitly enables a loopback development flag (disabled by default in production brokers).
+3. **Scheme**: Lowercase ASCII. MUST be `https`. All other schemes (`http`, `file`, `ftp`, `javascript`, `data`, `chrome-extension`, etc.) MUST be rejected unconditionally in v1 (no `http://` loopback exception).
 4. **Host**:
-   - Convert Unicode internationalized domain names to canonical lowercase ASCII A-label form using IDNA/Punycode (UTS #46 / RFC 5890–5895) prior to storage and matching.
-   - Reject trailing-dot FQDNs (e.g., `https://example.com.`) to prevent ambiguous host comparisons.
+   - Convert Unicode internationalized domain names to canonical lowercase ASCII A-label form using **non-transitional** UTS #46 / IDNA2008 (`RFC 5890–5895`) processing prior to storage and matching (matching `docs/specs/protected-delivery-protocol.md`).
+   - Reject trailing-dot FQDNs (e.g., `https://example.com.`) unconditionally to prevent ambiguous host comparisons.
    - Format IPv6 literals bracketed and canonically compressed per RFC 5952 (e.g., `[::1]`).
-5. **Port**: Omit the default port (`443` for `https`; `80` for dev-only `http` loopback). Retain explicit non-default ports (e.g., `https://portal.example.com:8443`).
+5. **Port**: Omit the default port (`443` for `https`). Retain explicit non-default ports (e.g., `https://portal.example.com:8443`).
 6. **Exact match only**: A normalized request origin `R` matches a login item if and only if `R` is byte-for-byte equal to an element of `item.origins`. Subdomain inheritance (`https://sub.example.com` vs. `https://example.com`), suffix matching, and path-prefix matching are forbidden.
 
 ### 5.7 Schema v1 JSON Schema Reference (Summary)
@@ -342,7 +347,7 @@ Fill authorization is strictly origin-scoped. Every URL or origin added to `orig
         "account_identifier": { "type": "string", "maxLength": 256 },
         "password": { "type": "string", "maxLength": 1024 },
         "notes": { "type": ["string", "null"], "maxLength": 4096 },
-        "tags": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32 } },
+        "tags": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "maxLength": 32, "pattern": "^[a-z0-9][a-z0-9._-]*$" } },
         "agent_access": {
           "type": "object", "additionalProperties": false,
           "required": ["enabled", "allow_agents", "deny_agents"],
@@ -375,7 +380,7 @@ Fill authorization is strictly origin-scoped. Every URL or origin added to `orig
 }
 ```
 
-*Note*: Cross-field invariants (`deleted == true` implies `password == ""`, `notes == null`, `deleted_at != null`, `agent_access.enabled == false`; `status == "revoked"` implies `revoked_at != null`; `updated_at >= created_at`; normalized origins; unique `id` / `agent_id`) MUST be enforced by application-level validators in addition to JSON Schema validation.
+*Note*: Cross-field invariants (`deleted == true` implies `password == ""`, `notes == null`, `deleted_at != null`, `agent_access.enabled == false`; `status == "revoked"` implies `revoked_at != null` and is permanently terminal for that `agent_id` in v1; `updated_at >= created_at`; normalized `https` origins; unique `id` / `agent_id`) MUST be enforced by application-level validators in addition to JSON Schema validation.
 
 ---
 
@@ -385,18 +390,25 @@ The MCP `list_logins` tool exposes strictly non-secret metadata so an AI agent c
 
 ### 6.1 Exact Allowlist Schema
 
-Each element returned by `list_logins` MUST contain **exactly** these 6 fields (`additionalProperties: false`):
+Each element returned by `list_logins` MUST contain **exactly** these 5 fields (`additionalProperties: false`):
 
 | Output Field | Type | Source in `LoginItem` | Purpose |
 | --- | --- | --- | --- |
 | `id` | string (UUIDv4) | `item.id` | Stable handle for requesting a fill. |
 | `label` | string | `item.label` | Human-readable account disambiguator. |
-| `origins` | string[] | `item.origins` (copied array) | Normalized origins associated with this login. |
+| `origins` | string[] | `item.origins` (copied array) | Normalized non-empty origins (`1..32` entries; non-web items with empty `origins` are excluded from `list_logins`). |
 | `account_identifier` | string | `item.account_identifier` | Username/email/account ID needed to choose among accounts. |
-| `tags` | string[] | `item.tags` (copied array) | User-assigned categorization tags. |
-| `agent_access_enabled` | boolean | `item.agent_access.enabled` | Whether the agent may request fills for this item. |
+| `tags` | string[] | `item.tags` (copied array) | User-assigned categorization tags (`0..16` entries, `1..32` chars, `^[a-z0-9][a-z0-9._-]*$`). |
 
-Tombstoned items (`item.deleted == true`) MUST be excluded from `list_logins` results.
+**Strict least-privilege visibility filter**: `list_logins` MUST exclude any item for which **any** of the following holds:
+1. `item.deleted == true` (tombstoned),
+2. `item.agent_access.enabled == false`,
+3. the calling `agent_id` is absent from `agents[]` or has `status == "revoked"`,
+4. the calling `agent_id` is in `item.agent_access.deny_agents`,
+5. `item.agent_access.allow_agents` is non-empty and the calling `agent_id` is not in it, or
+6. `item.origins` is empty (non-web entries remain valid vault items with `0..32` origins in `items[]`, but are never projected into `list_logins`, which is why the delivery response schema can require `minItems: 1`).
+
+Vault format v1 imposes no hard cap on `items[]`. Per `docs/specs/protected-delivery-protocol.md`, `list_logins` caps its projected response array at `500` eligible entries and sets a `truncated` boolean flag when more eligible items exist.
 
 ### 6.2 Explicitly Forbidden Fields
 
@@ -411,9 +423,9 @@ The following fields MUST NEVER appear in a `list_logins` response, not even as 
 
 ### 6.3 Allowlist Construction Rule
 
-> **Normative rule**: Implementations MUST build the `list_logins` projection by allocating a fresh empty object and explicitly copying only the 6 allowlisted fields (`id`, `label`, `origins`, `account_identifier`, `tags`, `agent_access_enabled`). Implementations MUST NOT clone a full `LoginItem` and delete, strip, or omit secret fields.
+> **Normative rule**: Implementations MUST build the `list_logins` projection by allocating a fresh empty object and explicitly copying only the 5 allowlisted fields (`id`, `label`, `origins`, `account_identifier`, `tags`). Implementations MUST NOT clone a full `LoginItem` and delete, strip, or omit secret fields.
 
-Rationale: Allowlist construction fails closed when new secret fields are added in future schema versions; denylist/delete patterns silently leak newly added fields. Outbound MCP responses SHOULD be validated against the strict 6-field projection schema (`additionalProperties: false`) immediately prior to serialization.
+Rationale: Allowlist construction fails closed when new secret fields are added in future schema versions; denylist/delete patterns silently leak newly added fields. Outbound MCP responses SHOULD be validated against the strict 5-field projection schema (`additionalProperties: false`) immediately prior to serialization.
 
 ---
 
@@ -447,8 +459,8 @@ Rationale: Allowlist construction fails closed when new secret fields are added 
 
 ### 7.4 Consistency Guarantees and Limits
 
-- **Guarantee — Monotonic revocation on merge**: Once an `agent_id` is marked `"revoked"`, merging two diverged vaults MUST keep `"revoked"` (Section 9.4). Re-enabling access requires creating a new `agent_id` or explicitly issuing a higher-revision action after merge resolution.
-- **Guarantee — Immediate local kill-switch**: Revoking an agent on a running broker MUST immediately record the revocation in the local broker store (blocking subsequent requests in-process) and enqueue a vault write to sync the `"revoked"` record to Drive.
+- **Guarantee — Terminal monotonic revocation**: Once an `agent_id` is marked `"revoked"`, that state is **permanently terminal** for that `agent_id` in v1; merging two diverged vaults MUST keep `"revoked"` (Section 9.4). Re-enrolling a previously revoked agent MUST generate a fresh UUIDv4 `agent_id`.
+- **Guarantee — Immediate local kill-switch**: Revoking an agent on a running broker MUST immediately record the revocation in the local broker store (blocking subsequent requests in-process) and enqueue a vault write to sync the `"revoked"` record to Drive. Authentication and local revocation checks MUST run fail-closed **before** exposing vault-lock status (see `docs/specs/protected-delivery-protocol.md` for bearer-token hashing and evaluation-order requirements).
 - **Limit — Eventual consistency across devices**: Revocation propagation across distinct devices is bounded by each broker's sync/poll interval and network connectivity. An offline broker cannot observe a revocation performed on another device until it reconnects and fetches the newer `vault.vmcp`.
 - **Limit — Device-local material stays local**: Broker pairing private keys, active session tokens, approval UI state, local `(vault_id, highest_seen_revision)` watermarks, and audit logs MUST remain in the local broker store and MUST NOT be written into `vault.vmcp`.
 
@@ -517,20 +529,21 @@ Google Drive `appDataFolder` provides no automatic CRDT merging. VaultMCP combin
 
 - Each broker persists `(vault_id, highest_seen_revision, highest_seen_envelope_hash, updated_at)` in local durable storage outside Google Drive.
 - On every fetch of `vault.vmcp` (after AEAD verification and header-to-plaintext checks):
+  - If `vault.vmcp` is absent from `appDataFolder` (e.g., HTTP 404 / deleted) **and** a local watermark exists for `vault_id` -> **`SUSPECTED_ROLLBACK`** (hard stop; clients MUST NOT treat this as a first-run empty vault, MUST alert the user that the remote vault disappeared despite prior revision `N`, MUST preserve the local encrypted cache and watermark, and MUST require explicit user action to restore from export or intentionally re-initialize).
   - `remote.revision < watermark.highest_seen_revision` -> **`SUSPECTED_ROLLBACK`** (hard stop).
   - `remote.revision == watermark.highest_seen_revision` and `SHA-256(remote) != watermark.highest_seen_envelope_hash` -> **`SUSPECTED_ROLLBACK`** (equivocation / forked replay; hard stop).
   - `remote.revision == watermark.highest_seen_revision` and hash matches -> up to date.
   - `remote.revision > watermark.highest_seen_revision` -> valid forward advance; if `remote.revision == local_prev.revision + 1` and the client caches `local_prev_bytes`, verify `remote.parent_hash == SHA-256(local_prev_bytes)` (a mismatch signals skipped/rewritten history and MUST alert the user).
 - The watermark MUST only advance **after** (a) successful AEAD verification and structural validation of a fetched remote vault, or (b) confirmed remote commit of a pushed revision.
 - The watermark MUST NOT decrement automatically. Resetting it requires an explicit, heavily warned user recovery command after out-of-band verification of Drive revision history.
-- **First-seen device caveat (TOFU)**: A newly initialized device (or a device whose local broker storage was wiped) has no prior watermark. It therefore cannot detect a server rollback performed *before* its first unlock (Trust On First Use). Mitigation is limited to out-of-band verification (e.g., comparing the displayed `revision` number with another trusted device).
+- **First-seen device caveat (TOFU)**: A newly initialized device (or a device whose local broker storage was wiped) has no prior watermark. It therefore cannot detect a server rollback performed *before* its first unlock — including an older authentic pre-upgrade envelope carrying weaker (still >= floor) Argon2id parameters (Trust On First Use). Mitigation is limited to out-of-band verification; first-seen unlock UI SHOULD display the envelope's `revision` and Argon2id `(kdf_m_cost, kdf_t_cost, kdf_p_cost)` parameters for optional comparison against another trusted device.
 
 ### 9.3 Conflict Resolution State Machine
 
 ```mermaid
 stateDiagram-v2
     [*] --> FETCH_HEAD
-    FETCH_HEAD --> SUSPECTED_ROLLBACK: "rev < watermark OR (rev == watermark AND hash mismatch)"
+    FETCH_HEAD --> SUSPECTED_ROLLBACK: "rev < watermark OR (rev == watermark AND hash mismatch) OR (missing remote AND watermark exists)"
     FETCH_HEAD --> STALE_REMOTE: "rev > base_rev AND no local edits"
     FETCH_HEAD --> DIVERGED_EDITS: "rev > base_rev AND local edits exist"
     FETCH_HEAD --> CLEAN_PUSH: "rev == base_rev AND headRevisionId matches AND local edits exist"
@@ -561,8 +574,8 @@ stateDiagram-v2
 | `STALE_REMOTE` | No local edits, remote `rev > watermark` (and `> base_rev`). | Fetch, verify AEAD + structural checks + `parent_hash` continuity if prior bytes cached; reload state. | No | Advance to remote `rev` |
 | `DIVERGED_EDITS` | Local edits pending AND remote `rev > base_rev` (or upload precondition failed). | Verify remote AEAD + watermark; classify every `id` / `agent_id` delta using Section 9.4. Never blindly overwrite remote. | Never before merge/resolve | Advance to remote `rev` once verified |
 | `TOMBSTONE_VS_EDIT` | Same `item.id` has `deleted == true` on one branch and `deleted == false` edits on the other. | Apply Section 9.4 Case D (`deleted_at > edit.updated_at` -> tombstone wins; else `USER_GUIDED_CONFLICT`). | No | No extra change |
-| `USER_GUIDED_CONFLICT` | Unsafe merge (differing `password`, `notes`, or `agent_access`, or `edit.updated_at >= deleted_at`). | Save encrypted conflict copy (Section 9.5), retain remote as current head, present side-by-side diff for explicit user resolution. | **Never** | Keep remote watermark |
-| `SUSPECTED_ROLLBACK` | Remote `rev < watermark.rev`, OR `rev == watermark.rev` with different `SHA-256(remote)`. | **Hard stop**. Fail closed, alert user with local vs. remote revision/hash, preserve local encrypted copy, block push. | **Never** | **Never decrement** |
+| `USER_GUIDED_CONFLICT` | Unsafe merge (differing `password`, `notes`, `agent_access`, `origins`, or `account_identifier`, or `edit.updated_at >= deleted_at`). | Save encrypted conflict copy (Section 9.5), retain remote as current head, present side-by-side diff for explicit user resolution. | **Never** | Keep remote watermark |
+| `SUSPECTED_ROLLBACK` | Remote `rev < watermark.rev`, OR `rev == watermark.rev` with different `SHA-256(remote)`, OR remote `vault.vmcp` missing (HTTP 404) while a local watermark exists. | **Hard stop**. Fail closed, alert user with local vs. remote state (revision/hash or disappearance), preserve local encrypted cache/watermark, block push, and (if missing) require explicit user action to restore from export or intentionally re-initialize. | **Never** | **Never decrement** |
 
 ### 9.4 Deterministic Entry-Level Merge Rules
 
@@ -571,9 +584,9 @@ When classifying `DIVERGED_EDITS` (local draft `L` vs. verified remote head `R`,
 - **Case A — Disjoint `item.id`**: Item added or modified on only one side -> keep the modified/added entry (union by `id`).
 - **Case B — Identical entry**: Same `item.id` on both `L` and `R` with all semantic fields identical -> deduplicate into one entry.
 - **Case C — Both live, same `item.id`, differing fields**:
-  - If `password`, `notes`, or `agent_access` differ between `L` and `R` -> **`USER_GUIDED_CONFLICT`** (never silently discard a password, note, or access restriction).
-  - Else (`password`, `notes`, and `agent_access` are byte-for-byte identical, only metadata such as `label`, `tags`, `origins`, or `account_identifier` differ) -> deterministic Last-Writer-Wins (LWW) using `updated_at`; if `updated_at` is equal, tie-break by lexicographically greater `last_client_id` of the branch that authored the revision (deterministic across all devices).
-  - If `L` and `R` both remain live and no common base `B` is available to confirm whether a metadata change was intentional, clients MAY still escalate to `USER_GUIDED_CONFLICT` if preferred by policy.
+  - If `password`, `notes`, `agent_access`, `origins`, or `account_identifier` differ between `L` and `R` -> **`USER_GUIDED_CONFLICT`** (never silently discard a password, note, access restriction, origin removal, or account identifier change).
+  - Else (`password`, `notes`, `agent_access`, `origins`, and `account_identifier` are byte-for-byte identical; only display metadata `label` or `tags` differ) -> deterministic Last-Writer-Wins (LWW) using `updated_at`; if `updated_at` is equal, tie-break by lexicographically greater `last_client_id` of the branch that authored the revision (deterministic across all devices).
+  - If `L` and `R` both remain live and no common base `B` is available to confirm whether a display-metadata change was intentional, clients MAY still escalate to `USER_GUIDED_CONFLICT` if preferred by policy.
 - **Case D — `TOMBSTONE_VS_EDIT` (same `item.id`)**:
   - Both branches tombstoned (`deleted == true` on both): tombstone wins; keep the later `deleted_at` and ensure `password == ""`, `notes == null`, `agent_access.enabled == false`.
   - One tombstoned, one edited live:
@@ -582,7 +595,7 @@ When classifying `DIVERGED_EDITS` (local draft `L` vs. verified remote head `R`,
 - **Case E — `agents[]` registry (keyed by `agent_id`)**:
   - Disjoint `agent_id`: union.
   - Identical record: deduplicate.
-  - **Revocation always wins**: if either `L` or `R` has `status == "revoked"`, the merged record MUST have `status == "revoked"` with the earlier `revoked_at` (and non-null `revocation_reason` if either side supplied one).
+  - **Revocation always wins (terminal)**: if either `L` or `R` has `status == "revoked"`, the merged record MUST remain `"revoked"` permanently for that `agent_id` (Section 7.4), with the earlier `revoked_at` (and non-null `revocation_reason` if either side supplied one).
 
 When all deltas auto-merge cleanly, the merged vault is staged with `revision = R.revision + 1`, `parent_hash = SHA-256(R_envelope_bytes)`, and a fresh 24-byte `aead_nonce`, then pushed via `CLEAN_PUSH`.
 
@@ -590,11 +603,11 @@ When all deltas auto-merge cleanly, the merged vault is staged with `revision = 
 
 Whenever entering `USER_GUIDED_CONFLICT` (or if the user saves a disputed branch during `SUSPECTED_ROLLBACK`):
 
-- Persist the local unsaved branch as a separate encrypted file inside `appDataFolder` using the naming pattern:
+- Persist the local unsaved branch as a separate encrypted file inside `appDataFolder` using the opaque naming pattern:
   ```text
-  vault.conflict-<YYYYMMDDTHHMMSSZ>-rev<N>-<client_prefix>.vmcp
+  vault.conflict-<random_hex>.vmcp
   ```
-  where `<client_prefix>` is the first 8 hex characters of `last_client_id`, and `<N>` is the local draft's target revision number.
+  where `<random_hex>` is 128 CSPRNG bits encoded as 32 lowercase hexadecimal characters (generated fail-closed with a non-zero assertion). Using an opaque random suffix avoids exposing conflict timestamps, revision numbers, or client ID prefixes in Drive filenames; all conflict metadata remains inside the encrypted envelope.
 - Conflict copies MUST use the full `vault.vmcp` v1 binary envelope format with a fresh 24-byte `aead_nonce` and MUST remain encrypted at rest (never written as plaintext).
 - Never delete or overwrite the remote `vault.vmcp` while an unresolved conflict copy exists unless the user explicitly commits a resolution referencing `parent_hash = SHA-256(current_remote_bytes)`.
 
@@ -685,7 +698,7 @@ The canonical compact JSON payload (no whitespace/newlines) serializes to **1,83
 
 1. Confirm `len(file) >= 152`; parse fixed fields in LE order.
 2. Verify `magic == "VMCPVLT\0"`, `format_version == 1`, `flags == 0`, `kdf_alg_id == 0x01`, `kdf_version == 0x13`, `kdf_reserved == 0`, `aead_alg_id == 0x01`, `aead_reserved == 00 00 00`.
-3. Check `kdf_m_cost = 65536` in `[19456, 262144]`, `kdf_t_cost = 3` in `[2, 16]`, `kdf_p_cost = 1` in `[1, 8]`, `65536 >= 8 * 1`.
+3. Check `kdf_m_cost = 65536` in `[19456, 262144]`, `kdf_t_cost = 3` in `[2, 16]`, `kdf_p_cost = 1` in `[1, 8]`, `65536 >= 8 * 1`, and `65536 * 3 = 196608 <= 1_048_576`.
 4. Check `136 + 1837 + 16 == 1989 == len(file)`.
 5. Check `revision = 4` in `[1, 2^53 - 1]` and `parent_hash != 0x00 * 32`; check `vault_id` UUIDv4 bits (`0x46` version nibble `4`, `0x9b` variant `10xx`).
 6. Check local watermark (assuming `highest_seen_revision <= 3`, forward advance permitted).
@@ -695,11 +708,12 @@ The canonical compact JSON payload (no whitespace/newlines) serializes to **1,83
 
 #### Step 5: Resulting `list_logins` Projection (Allowlist Copy)
 
+Assuming the calling `agent_id` is `"a1b2c3d4-0000-4000-8000-000000000001"`, item `...1103` is excluded because `agent_access.enabled == false` (Section 6.1):
+
 ```json
 [
-  {"id":"11111111-1111-4111-8111-111111111101","label":"Utility Portal - Home","origins":["https://portal.example.com"],"account_identifier":"home-acct-001","tags":["utility","home"],"agent_access_enabled":true},
-  {"id":"11111111-1111-4111-8111-111111111102","label":"Utility Portal - Office","origins":["https://portal.example.com"],"account_identifier":"office-acct-002","tags":["utility","work"],"agent_access_enabled":true},
-  {"id":"11111111-1111-4111-8111-111111111103","label":"Utility Portal - Parents House","origins":["https://portal.example.com"],"account_identifier":"parents-acct-003","tags":["utility","family"],"agent_access_enabled":false}
+  {"id":"11111111-1111-4111-8111-111111111101","label":"Utility Portal - Home","origins":["https://portal.example.com"],"account_identifier":"home-acct-001","tags":["utility","home"]},
+  {"id":"11111111-1111-4111-8111-111111111102","label":"Utility Portal - Office","origins":["https://portal.example.com"],"account_identifier":"office-acct-002","tags":["utility","work"]}
 ]
 ```
 
@@ -718,7 +732,7 @@ Flipping any single bit/byte anywhere in `vault.vmcp` fails verification and rel
 | `revision` | `[28..36)` | Structural / Watermark / AEAD | `0` or `> 2^53-1` fails parse; lower value triggers watermark rollback; any change fails `AAD` Poly1305 verification. | No |
 | `parent_hash` | `[36..68)` | Structural / AEAD | All-zero when `rev > 1` fails parse; any mutation fails `AAD` Poly1305 verification. | No |
 | `kdf_alg_id` / `kdf_version` / `kdf_reserved` | `[68..72)` | Parse-time (and AAD) | Rejected as unsupported algorithm/version or nonzero reserved field; `AAD` mismatch also breaks Poly1305 tag. | No |
-| `kdf_m_cost` / `kdf_t_cost` / `kdf_p_cost` | `[72..84)` | Policy / KDF + AEAD | Out-of-bounds value fails floor/ceiling check; in-bounds mutation derives wrong `key` AND alters `AAD`, failing Poly1305 verification. | No |
+| `kdf_m_cost` / `kdf_t_cost` / `kdf_p_cost` | `[72..84)` | Policy / KDF + AEAD | Out-of-bounds value fails floor/ceiling or combined `m * t <= 1_048_576` check; in-bounds mutation derives wrong `key` AND alters `AAD`, failing Poly1305 verification. | No |
 | `kdf_salt` | `[84..100)` | KDF + AEAD | Derives completely different 32-byte `key` AND alters `AAD`; fails Poly1305 verification. | No |
 | `aead_alg_id` / `aead_reserved` | `[100..104)` | Parse-time (and AAD) | Rejected as unsupported AEAD ID or nonzero reserved byte; `AAD` mismatch also breaks Poly1305 tag. | No |
 | `aead_nonce` | `[104..128)` | AEAD | Alters HChaCha20 subkey, keystream, Poly1305 one-time key, AND `AAD`; fails Poly1305 verification. | No |
@@ -735,7 +749,7 @@ Assume initial synced state on both Device A and Device B: `vault.vmcp` at `revi
    - Device B edits online and pushes `rev = 11` (`hash = H11`, `parent_hash = H10`).
    - Device A reconnects, runs `FETCH_HEAD`: sees remote `rev = 11 (H11) > base_rev = 10` while local edits are pending.
    - Transitions to `DIVERGED_EDITS`. Remote `H11` passes AEAD and watermark check (`11 > 10`); watermark advances to `(11, H11)`.
-   - Entry-level classifier merges Device A's delta onto `H11`. If safe -> `AUTO_MERGED` -> `CLEAN_PUSH` writes `rev = 12` with `parent_hash = H11`. If unsafe -> `USER_GUIDED_CONFLICT` saves encrypted `vault.conflict-<ts>-rev11-<A>.vmcp` without overwriting `H11`.
+   - Entry-level classifier merges Device A's delta onto `H11`. If safe -> `AUTO_MERGED` -> `CLEAN_PUSH` writes `rev = 12` with `parent_hash = H11`. If unsafe -> `USER_GUIDED_CONFLICT` saves encrypted `vault.conflict-<random_hex>.vmcp` without overwriting `H11`.
 
 2. **Scenario 2 — Simultaneous edit of different logins**:
    - Device A updates `label` and `password` on item `...1101` (base `rev = 10`).
@@ -747,8 +761,8 @@ Assume initial synced state on both Device A and Device B: `vault.vmcp` at `revi
 3. **Scenario 3 — Simultaneous edit of the same login**:
    - *Subcase 3a (secret/policy conflict)*: Device A rotates `password` on `...1101` while Device B independently rotates `password` (or toggles `agent_access.enabled`) on `...1101` and pushes `rev = 11` (`H11`).
      - `DIVERGED_EDITS` -> **Case C** detects differing `password`/`agent_access` on the same `id` -> `USER_GUIDED_CONFLICT`.
-     - Remote `H11` is kept intact; Device A saves encrypted conflict copy `vault.conflict-<ts>-rev11-<A>.vmcp` and prompts the user to choose A's version, B's version, or keep both as distinct items.
-   - *Subcase 3b (metadata-only edit, identical secrets)*: Both A and B edit `tags` / `label` on `...1101` with identical `password`, `notes`, and `agent_access`.
+     - Remote `H11` is kept intact; Device A saves encrypted conflict copy `vault.conflict-<random_hex>.vmcp` and prompts the user to choose A's version, B's version, or keep both as distinct items.
+   - *Subcase 3b (display-metadata-only edit, identical secrets and authorization fields)*: Both A and B edit `tags` / `label` on `...1101` with identical `password`, `notes`, `agent_access`, `origins`, and `account_identifier`.
      - **Case C** resolves deterministically by higher `updated_at` (tie-break: lexicographically greater `last_client_id`) -> `AUTO_MERGED` -> `CLEAN_PUSH` writes `rev = 12` (`parent_hash = H11`).
 
 4. **Scenario 4 — Malicious server rollback to revision `N-1`**:
@@ -759,13 +773,18 @@ Assume initial synced state on both Device A and Device B: `vault.vmcp` at `revi
    - Client fails closed, alerts the user showing local rev `10` vs. remote rev `9`, refuses to decrement the watermark, refuses to overwrite remote, and preserves local state.
    - *Same-revision equivocation variant*: If storage instead serves a different valid envelope `H10'` at `revision = 10`, the check `SHA-256(remote) != H10` likewise transitions to `SUSPECTED_ROLLBACK`.
 
+5. **Scenario 5 — Remote `vault.vmcp` deletion with existing local watermark**:
+   - Device A previously synced `revision = 10` (`hash = H10`); local watermark is `(vault_id, 10, H10)`.
+   - Compromised storage deletes `vault.vmcp` from `appDataFolder`, returning HTTP 404 on `FETCH_HEAD`.
+   - Because a local watermark exists, Device A transitions immediately to **`SUSPECTED_ROLLBACK`** (NOT first-run initialization). It alerts the user that the remote vault disappeared despite prior revision `10`, preserves the local encrypted cache and watermark, and requires explicit user action to restore from an export or intentionally re-initialize.
+
 ---
 
 ## 11. Open Questions and Decisions Pending Sign-Off
 
-- **Argon2id defaults**: Confirm `m_cost = 65536` KiB, `t_cost = 3`, `p_cost = 1` (and floor/ceiling) after Phase 2 WASM benchmarks across desktop and mobile browsers (Chrome, Firefox, Safari/iOS WebKit).
-- **Argon2id `associated_data` library support**: Verify that the selected Phase 2 WASM Argon2id binding exposes RFC 9106 `associated_data` (`X`) directly. If not, decide between switching bindings or deriving `key` via `HKDF-SHA256(argon2id_raw_out, salt=kdf_salt, info="vaultmcp.vmcp.v1.kdf")`.
+- **Argon2id defaults and combined cap**: Confirm `m_cost = 65536` KiB, `t_cost = 3`, `p_cost = 1`, per-parameter floor/ceiling, and the combined `kdf_m_cost * kdf_t_cost <= 1_048_576` DoS ceiling after Phase 2 WASM benchmarks across desktop and mobile browsers (Chrome, Firefox, Safari/iOS WebKit).
+- **Argon2id `associated_data` construction (decided)**: Locked to RFC 9106 `associated_data` (`X = kdf_ad`) as the single normative v1 construction; the HKDF wrapper alternative is removed (switching constructions requires a `format_version` bump). Phase 2 implementation requirement: select a Rust/WASM Argon2id crate that exposes RFC 9106 `associated_data` support directly (not a runtime fallback).
 - **Tombstone retention window**: Confirm whether 90 days is the right minimum retention window before offering optional tombstone compaction.
-- **Dev loopback origin exception**: Confirm whether v1 brokers should support the opt-in `http://localhost` / `127.0.0.1` / `[::1]` flag or enforce `https` unconditionally.
+- **Dev loopback origin exception (decided)**: Closed for v1 — `https` is enforced unconditionally with no `http://` loopback exception (Section 5.6).
 - **Drive `appDataFolder` conditional writes**: Verify in Phase 2 whether Google Drive v3 supports atomic `If-Match` / `headRevisionId` preconditions on `appDataFolder` uploads, or whether pre-write check + read-after-write verification is the primary fallback.
-- **Same-item metadata LWW vs. strict prompt**: Confirm whether Case C metadata-only conflicts (identical `password`, `notes`, `agent_access`) should auto-merge via LWW or also require user confirmation when no common base snapshot is retained.
+- **Same-item display-metadata LWW vs. strict prompt**: Confirm whether Case C display-metadata-only conflicts (identical `password`, `notes`, `agent_access`, `origins`, and `account_identifier`; only `label` or `tags` differ) should auto-merge via LWW or also require user confirmation when no common base snapshot is retained.
